@@ -15,16 +15,22 @@ export function createRateLimiter(windowMs: number, maxHits: number): RateLimite
       const list = hits.get(address);
       if (!list) return true;
       const recent = list.filter((t) => now - t < windowMs);
-      hits.set(address, recent);
+      if (recent.length === 0) {
+        hits.delete(address);
+      } else {
+        hits.set(address, recent);
+      }
       return recent.length < maxHits;
     },
     record(address, now) {
       const list = hits.get(address) ?? [];
       list.push(now);
-      hits.set(
-        address,
-        list.filter((t) => now - t < windowMs),
-      );
+      const recent = list.filter((t) => now - t < windowMs);
+      if (recent.length === 0) {
+        hits.delete(address);
+      } else {
+        hits.set(address, recent);
+      }
     },
   };
 }
