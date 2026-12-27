@@ -12,6 +12,7 @@ import {
   MAX_HAZARDS,
   DEFAULT_ARENA,
   resolveMatchSettings,
+  FighterStateId,
   type FighterSnapshot,
   type InputFrame,
   type MatchSettings,
@@ -1314,10 +1315,16 @@ export class NetMatch {
       for (let i = 0; i < this.numFighters; i++) {
         const c = currF[i] as FighterSnapshot;
         const p = prevF[i] as FighterSnapshot;
+        // If the previous state was RESPAWN or DEAD, the fighter was parked
+        // off-stage. Blending from that position causes the camera to slide.
+        // Use the current position directly without lerping in that case.
+        // Normal movement must still be blended, or fighters will stutter.
+        const useCurrentOnly =
+          p.state === FighterStateId.RESPAWN || p.state === FighterStateId.DEAD;
         fighters[i] = {
           ...snapshotToRenderFighter(c),
-          x: lerp(fx.toFloat(p.posX), fx.toFloat(c.posX), alpha),
-          y: lerp(fx.toFloat(p.posY), fx.toFloat(c.posY), alpha),
+          x: useCurrentOnly ? fx.toFloat(c.posX) : lerp(fx.toFloat(p.posX), fx.toFloat(c.posX), alpha),
+          y: useCurrentOnly ? fx.toFloat(c.posY) : lerp(fx.toFloat(p.posY), fx.toFloat(c.posY), alpha),
         };
       }
     } else {

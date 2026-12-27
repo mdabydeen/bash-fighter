@@ -16,6 +16,7 @@ import {
   type HazardSnapshot,
   type InputFrame,
   type MatchSettings,
+  FighterStateId,
   DEFAULT_ARENA,
 } from '@bash-fighter/sim';
 import { buildLocalBots, buildTickInputs, hasHumanAttackPress, type BotController } from './local-crowd-bots.ts';
@@ -312,9 +313,15 @@ export class Match {
     for (let i = 0; i < this.numFighters; i++) {
       const prev = this.prevSnapshots[i] as FighterSnapshot;
       const curr = this.currSnapshots[i] as FighterSnapshot;
+      // If the previous state was RESPAWN or DEAD, the fighter was parked
+      // off-stage. Blending from that position causes the camera to slide.
+      // Use the current position directly without lerping in that case.
+      // Normal movement must still be blended, or fighters will stutter.
+      const useCurrentOnly =
+        prev.state === FighterStateId.RESPAWN || prev.state === FighterStateId.DEAD;
       fighters.push({
-        x: lerp(fx.toFloat(prev.posX), fx.toFloat(curr.posX), alpha),
-        y: lerp(fx.toFloat(prev.posY), fx.toFloat(curr.posY), alpha),
+        x: useCurrentOnly ? fx.toFloat(curr.posX) : lerp(fx.toFloat(prev.posX), fx.toFloat(curr.posX), alpha),
+        y: useCurrentOnly ? fx.toFloat(curr.posY) : lerp(fx.toFloat(prev.posY), fx.toFloat(curr.posY), alpha),
         facing: curr.facing,
         state: curr.state,
         moveId: curr.moveId,
