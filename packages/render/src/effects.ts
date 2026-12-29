@@ -5,6 +5,15 @@
 // advance() cadence. See EffectsLayer.spawnHit/spawnElimination/shake.
 import { Container, Graphics } from 'pixi.js';
 import { PALETTE } from './palette.ts';
+import { worldToScreen, type CameraView } from './camera.ts';
+
+/** This frame's camera and viewport, used to turn world positions into
+ * screen positions for drawing. Never used to decide speed. */
+export interface TrailView {
+  cam: CameraView;
+  viewWidth: number;
+  viewHeight: number;
+}
 
 export interface HitEffectInput {
   /** Screen-space contact point (already camera-transformed). */
@@ -43,6 +52,10 @@ interface Pop {
   ageMs: number;
   lifeMs: number;
   baseScale: number;
+  /** How much the pop grows over its life, as a fraction of baseScale.
+   * Hits/eliminations expand; an explosion outline stays at the blast's
+   * real size, so it passes 0. */
+  grow?: number;
 }
 
 interface TrailSegment {
@@ -56,12 +69,20 @@ const POP_COLOR = PALETTE.hud;
 const TRAIL_COLOR = PALETTE.hud;
 const LAUNCH_TRAIL_COLOR = 0xe8b23c;
 
-// A fighter has to be moving at least this many screen pixels per
-// frame-equivalent (16.6667ms) while in hitstun before it earns a
-// launch trail -- normal walking/jumping never crosses this, only a
-// real knockback launch does, so the trail reads as "that hit was
-// violent" rather than appearing on ordinary movement.
-const TRAIL_SPEED_THRESHOLD_PX = 9;
+// A fighter has to be moving at least this fast in world space while in
+// hitstun before it earns a launch trail -- normal walking/jumping never
+// crosses this, only a real knockback launch does, so the trail reads as
+// "that hit was violent" rather than appearing on ordinary movement.
+// Measured in world units per ms so neither the frame rate nor camera
+// pans/zooms change the decision. Derived from the original screen-space
+// tuning: 9px per 16.6667ms frame at the 20-fighter zoom (scale 1.6 px per
+// world unit, matchCameraConfig's minScale) = 5.625 world units per frame.
+const TUNED_FRAME_MS = 1000 / 60;
+const TUNED_SCALE_PX_PER_UNIT = 1.6;
+const TRAIL_SPEED_THRESHOLD = 9 / TUNED_SCALE_PX_PER_UNIT / TUNED_FRAME_MS; // 0.3375 units/ms
+// Speed above the threshold at which a trail reaches full thickness and
+// alpha: the original 40px-per-frame ramp, converted the same way.
+const TRAIL_SPEED_RAMP = 40 / TUNED_SCALE_PX_PER_UNIT / TUNED_FRAME_MS; // 1.5 units/ms
 // Legibility pass (2026-09-19, impact-feedback task): at 20-fighter zoom
 // (minScale 1.6, see cameraConfig in packages/render/src/index.ts) a
 // fighter's own sprite is only ~22px wide on screen, so the original
@@ -75,6 +96,13 @@ const TRAIL_SPEED_THRESHOLD_PX = 9;
 const MAX_TRAIL_SEGMENTS = 24;
 const MAX_SPARK_PARTICLES = 120;
 const MAX_POPS = 40;
+/** Half-extent of a bomb blast in world units: the blast box is 40x40
+ * (packages/content/src/items/data.ts, #314), inside the warning ring's
+ * half-extent of 22 (item-sprite.ts BLAST_RING_HALF). The renderer turns
+ * this into screen px with the camera scale. */
+export const EXPLOSION_HALF_WORLD = 20;
+const EXPLOSION_LIFE_MS = 260; // under the ~300 ms the issue asks for
+const EXPLOSION_SPARKS = 14;
 // Same reasoning as MAX_TRAIL_SEGMENTS, applied to impact sparks/pops:
 // a 20-fighter pile-up can land many simultaneous hits (spawnHit is
 // called once per hit, each pushing up to 9 spark particles plus one
@@ -133,10 +161,10 @@ export class EffectsLayer {
   getLiveEffectsLoad(): number {
     return this.particles.length + this.pops.length + this.trails.length;
   }
-  // Last known screen position per fighter index, used only to measure
-  // frame-to-frame screen-space speed for the launch trail -- never
-  // read from or fed back into sim state.
   private launchRemainingMs = new Map<number, number>();
+  // Last known world position per fighter index, used only to measure
+  // world-space speed for the launch trail -- never read from or fed
+  // back into sim state.
   private lastTrailPos = new Map<number, { x: number; y: number }>();
 
   // Per-fighter-index flash timers (index -> remaining ms + total ms for
@@ -241,24 +269,30 @@ export class EffectsLayer {
     this.launchRemainingMs.set(fighterIndex, ms);
   }
 
-  /** Called once per fighter per render frame with its current screen
-   * position and whether it's currently in hitstun. Presentation-only:
-   * reads screen coordinates the renderer already computed from sim
-   * state, never sim velocity/PRNG, and never writes anything back.
-   * When the fighter is moving fast enough while in hitstun, drops a
-   * short fading streak behind it so a big launch reads as violent
-   * motion rather than a silent teleport-slide. Capped so 20
-   * simultaneous launches degrade to fewer/shorter segments instead of
-   * piling up Graphics nodes. */
-  trailFighter(fighterIndex: number, x: number, y: number, inHitstun: boolean): void {
+  /** Called once per fighter per render frame with its current world
+   * position, the ms since the previous render frame and this frame's
+   * camera. Presentation-only: reads positions the renderer already has,
+   * never sim velocity/PRNG, and never writes anything back. Speed is
+   * world-space displacement over elapsed ms, so frame rate and camera
+   * motion do not change whether a trail is drawn. When the fighter is
+   * moving fast enough while in hitstun, drops a short fading streak
+   * behind it so a big launch reads as violent motion rather than a
+   * silent teleport-slide. Capped so 20 simultaneous launches degrade to
+   * fewer/shorter segments instead of piling up Graphics nodes. */
+  trailFighter(
+    fighterIndex: number,
+    worldX: number,
+    worldY: number,
+    inHitstun: boolean,
+    dtMs: number,
+    view: TrailView,
+  ): void {
     const prev = this.lastTrailPos.get(fighterIndex);
-    this.lastTrailPos.set(fighterIndex, { x, y });
+    this.lastTrailPos.set(fighterIndex, { x: worldX, y: worldY });
     const launched = (this.launchRemainingMs.get(fighterIndex) ?? 0) > 0;
-    if (!prev || !(inHitstun || launched)) return;
-    const dx = x - prev.x;
-    const dy = y - prev.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist < TRAIL_SPEED_THRESHOLD_PX) return;
+    if (!prev || !(inHitstun || launched) || dtMs <= 0) return;
+    const speed = Math.hypot(worldX - prev.x, worldY - prev.y) / dtMs;
+    if (speed < TRAIL_SPEED_THRESHOLD) return;
     if (this.trails.length >= MAX_TRAIL_SEGMENTS) {
       // Drop the oldest segment rather than skip the new one -- under
       // heavy load this keeps the *most recent* hits visible, which is
@@ -267,14 +301,25 @@ export class EffectsLayer {
       const oldest = this.trails.shift();
       oldest?.g.destroy();
     }
-    const speedFrac = Math.min(1, (dist - TRAIL_SPEED_THRESHOLD_PX) / 40);
+    const speedFrac = Math.min(1, (speed - TRAIL_SPEED_THRESHOLD) / TRAIL_SPEED_RAMP);
     const thickness = launched ? 7 + speedFrac * 8 : 3 + speedFrac * 4;
+    // Both ends go through this frame's camera, so the streak shows only
+    // the fighter's own motion, not how far the view moved.
+    const from = worldToScreen(prev.x, prev.y, view.cam, view.viewWidth, view.viewHeight);
+    const to = worldToScreen(worldX, worldY, view.cam, view.viewWidth, view.viewHeight);
     const g = new Graphics();
-    g.moveTo(prev.x, prev.y);
-    g.lineTo(x, y);
+    g.moveTo(from.x, from.y);
+    g.lineTo(to.x, to.y);
     g.stroke({ color: launched ? LAUNCH_TRAIL_COLOR : TRAIL_COLOR, width: thickness, alpha: 0.5 + speedFrac * 0.3 });
     this.trailLayer.addChild(g);
     this.trails.push({ g, ageMs: 0, lifeMs: 110 + speedFrac * 80 });
+  }
+
+  /** Record a fighter's current world position without drawing a trail
+   * (used during hit-pause freeze frames so the first frame after freeze
+   * does not divide the entire freeze displacement by a single dtMs). */
+  syncTrailPos(fighterIndex: number, worldX: number, worldY: number): void {
+    this.lastTrailPos.set(fighterIndex, { x: worldX, y: worldY });
   }
 
   /** Drop tracked position state for a fighter that's no longer live
@@ -299,6 +344,62 @@ export class EffectsLayer {
     this.popLayer.addChild(ring);
     this.pops.push({ g: ring, ageMs: 0, lifeMs: 380, baseScale: 1 });
     this.addShake(1, /* eliminationBoost */ 1.5, shakeAttenuation);
+  }
+
+  /** A bomb going off (#315): a short burst covering the blast's real
+   * footprint. `halfSizePx` is the blast half-extent already turned into
+   * screen px by the caller (EXPLOSION_HALF_WORLD * camera scale), so it
+   * reads at the true 40x40 world size at any zoom. Sparks reuse the
+   * hit-particle cap, so a pile-up degrades the same way hits do.
+   * Reduced motion: a fading outline at the same size, no sparks and no
+   * shake -- the information (where, how big) stays, the motion goes. */
+  spawnExplosion(x: number, y: number, halfSizePx: number, shakeAttenuation = 1): void {
+    const half = Math.max(4, halfSizePx);
+    const corner = half * 0.3;
+    const box = new Graphics();
+    box.roundRect(-half, -half, half * 2, half * 2, corner);
+    if (isReducedMotion()) {
+      box.stroke({ color: PALETTE.danger, width: 3 });
+    } else {
+      box.fill({ color: PALETTE.danger, alpha: 0.55 });
+      box.stroke({ color: PALETTE.accent, width: 3 });
+      // Bright core, half the blast size, so the centre reads hottest.
+      box.roundRect(-half / 2, -half / 2, half, half, corner / 2);
+      box.fill({ color: PALETTE.hud, alpha: 0.7 });
+    }
+    box.position.set(x, y);
+    if (this.pops.length >= MAX_POPS) {
+      const oldest = this.pops.shift();
+      oldest?.g.destroy();
+    }
+    this.popLayer.addChild(box);
+    this.pops.push({ g: box, ageMs: 0, lifeMs: EXPLOSION_LIFE_MS, baseScale: 1, grow: 0 });
+
+    if (isReducedMotion()) return;
+    for (let i = 0; i < EXPLOSION_SPARKS; i++) {
+      if (this.particles.length >= MAX_SPARK_PARTICLES) {
+        const oldest = this.particles.shift();
+        oldest?.g.destroy();
+      }
+      const g = new Graphics();
+      const size = 2 + Math.random() * 3;
+      g.circle(0, 0, size);
+      g.fill({ color: i % 2 === 0 ? PALETTE.accent : PALETTE.danger });
+      g.position.set(x, y);
+      this.particleLayer.addChild(g);
+      const angle = (i / EXPLOSION_SPARKS) * Math.PI * 2 + Math.random() * 0.4;
+      // Reach roughly the blast edge over the burst's life.
+      const speed = (half / 12) * (0.6 + Math.random() * 0.6);
+      this.particles.push({
+        g,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        ageMs: 0,
+        lifeMs: EXPLOSION_LIFE_MS,
+        size,
+      });
+    }
+    this.addShake(0.8, 1, shakeAttenuation);
   }
 
   /** Quadrature-ish combine so simultaneous hits (common with 20
@@ -369,7 +470,7 @@ export class EffectsLayer {
       }
       const t = p.ageMs / p.lifeMs;
       p.g.alpha = (1 - t) * 0.9;
-      p.g.scale.set(p.baseScale * (1 + t * 1.6));
+      p.g.scale.set(p.baseScale * (1 + t * (p.grow ?? 1.6)));
       return true;
     });
 

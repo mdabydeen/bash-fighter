@@ -17,8 +17,10 @@ import type { Fixed } from '../math/fixed.ts';
 import { seedRng, nextBounded, type RngState } from '../math/prng.ts';
 import { BUTTON_JUMP, BUTTON_ATTACK, BUTTON_SPECIAL, BUTTON_SHIELD, makeInputFrame, type InputFrame } from '../types.ts';
 import { MoveId, findMove } from '../moves/types.ts';
+import { ItemTypeId } from '../items/types.ts';
 import type { Sim, FighterSnapshot } from '../sim.ts';
 import { MAX_JUMPS } from '../sim.ts';
+import { AirRecovery } from './air-recovery.ts';
 
 export const BotDifficulty = {
   EASY: 0,
@@ -109,6 +111,9 @@ interface DifficultyTuning {
    * see the dated wiki page for the diagnosis (bots never issued
    * down+jump, so drop-through platforms on 3 stages went unused). */
   verticalPursuit: boolean;
+  /** Ticks after a hit's stun before a bot over a pit starts back (see
+   * air-recovery.ts). */
+  recoveryReactionTicks: number;
 }
 
 const TUNING: Record<BotDifficultyValue, DifficultyTuning> = {
@@ -134,6 +139,7 @@ const TUNING: Record<BotDifficultyValue, DifficultyTuning> = {
     pursuitHesitationPerMille: 550,
     pursuitLeadTicks: 0,
     verticalPursuit: false,
+    recoveryReactionTicks: 12, // 200ms
   },
   [BotDifficulty.MEDIUM]: {
     reactionTicks: 14, // ~230ms
@@ -149,6 +155,7 @@ const TUNING: Record<BotDifficultyValue, DifficultyTuning> = {
     pursuitHesitationPerMille: 60,
     pursuitLeadTicks: 0,
     verticalPursuit: true,
+    recoveryReactionTicks: 6,
   },
   [BotDifficulty.HARD]: {
     reactionTicks: 6, // 100ms
@@ -164,6 +171,7 @@ const TUNING: Record<BotDifficultyValue, DifficultyTuning> = {
     pursuitHesitationPerMille: 10,
     pursuitLeadTicks: 10,
     verticalPursuit: true,
+    recoveryReactionTicks: 6,
   },
 };
 
@@ -182,6 +190,10 @@ const TUNING: Record<BotDifficultyValue, DifficultyTuning> = {
 // reach (see per-move offsetX/width in packages/content character data,
 // and hurtboxWidth 10-24 across the roster).
 const ATTACK_RANGE_X: Fixed = fx.fromFloat(16.0);
+/** Swing distance while holding a Slam Bat. Its hit box ends 24 units in
+ * front of the holder and the slimmest hurtbox adds 5, so this leaves 3
+ * units for the target to move before the swing lands. */
+const BAT_ATTACK_RANGE_X: Fixed = fx.fromFloat(26.0);
 const ATTACK_RANGE_Y: Fixed = fx.fromFloat(15.0);
 /** Probability in [0,1000) that an attack a bot has already decided to
  * throw becomes its special instead, when the special would actually
@@ -368,6 +380,7 @@ export class BotController {
   readonly fighterIndex: number;
   readonly difficulty: BotDifficultyValue;
   private rng: RngState;
+  private readonly recovery: AirRecovery;
   private decisionCooldown = 0;
   private cached: InputFrame = makeInputFrame();
   /** Sticky target index (-1 = none yet). Kept across decisions so bots
@@ -408,6 +421,7 @@ export class BotController {
     this.difficulty = difficulty;
     this.rng = seedRng(seed);
     this.protectedIndices = protectedIndices ?? EMPTY_SET;
+    this.recovery = new AirRecovery(TUNING[difficulty].recoveryReactionTicks);
   }
 
   private rollPerMille(): number {
@@ -430,6 +444,12 @@ export class BotController {
     if (self.eliminated) {
       return makeInputFrame();
     }
+    const chosen = this.chooseInput(sim, self);
+    const target = this.targetIndex >= 0 ? sim.getFighter(this.targetIndex) : null;
+    return this.recovery.apply(self, chosen, target, sim.getArena().platforms);
+  }
+
+  private chooseInput(sim: Sim, self: FighterSnapshot): InputFrame {
     if (this.decisionCooldown > 0) {
       this.decisionCooldown -= 1;
       // Re-check the attack trigger every tick, not just on the bot's
@@ -475,7 +495,7 @@ export class BotController {
     const target = sim.getFighter(this.targetIndex);
     if (target.eliminated) return this.cached;
     const tuning = TUNING[this.difficulty];
-    const inRange = this.inAttackRange(self, target);
+    const inRange = this.inSwingRange(sim, self, target);
     const vulnerable = this.isVulnerable(target);
     const baseHesitation = tuning.pursuitEnabled && vulnerable ? tuning.pursuitHesitationPerMille : tuning.hesitationPerMille;
     const lateGameHesitation = finishHesitationPerMille(tuning, countAlive(sim), vulnerable, baseHesitation);
@@ -544,7 +564,7 @@ export class BotController {
       const heldItemSlot = this.findHeldItemSlot(sim);
       if (heldItemSlot >= 0) {
         // Holding an item: use it on a nearby target, same button as attack.
-        if (target && this.inAttackRange(self, target)) {
+        if (target && this.inSwingRange(sim, self, target)) {
           buttons |= BUTTON_ATTACK;
           stickX = signOf(fx.sub(target.posX, self.posX));
         } else if (target) {
@@ -873,9 +893,18 @@ export class BotController {
     return false;
   }
 
-  private inAttackRange(self: FighterSnapshot, target: FighterSnapshot): boolean {
+  /** inAttackRange, plus the bat's extra reach. The item lookup runs only
+   * when it can change the answer: this is called every tick. */
+  private inSwingRange(sim: Sim, self: FighterSnapshot, target: FighterSnapshot): boolean {
+    if (this.inAttackRange(self, target)) return true;
+    if (!this.inAttackRange(self, target, BAT_ATTACK_RANGE_X)) return false;
+    const slot = this.findHeldItemSlot(sim);
+    return slot >= 0 && sim.getItem(slot).typeId === ItemTypeId.BAT;
+  }
+
+  private inAttackRange(self: FighterSnapshot, target: FighterSnapshot, rangeX: Fixed = ATTACK_RANGE_X): boolean {
     return (
-      fx.abs(fx.sub(target.posX, self.posX)) <= ATTACK_RANGE_X &&
+      fx.abs(fx.sub(target.posX, self.posX)) <= rangeX &&
       fx.abs(fx.sub(target.posY, self.posY)) <= ATTACK_RANGE_Y
     );
   }

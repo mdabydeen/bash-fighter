@@ -8,8 +8,8 @@
 import { PALETTE } from '@bash-fighter/render';
 import { AutoContinue } from './auto-continue.ts';
 import { MatchRatingRow } from './match-rating-row.ts';
-import { buildStandings, focusStandings, finishedWithoutKos, NO_KO_HEADLINE, ownResultHeadline, RANKING_RULE_LINE, sharedFirstLine, tiedHeadline, type TimedBrawlScore } from '../timed-brawl.ts';
-import { recordKos, nextGoalLine, safeLocalStorage, standingScoreLabel, zeroKoNextLine } from '../personal-best.ts';
+import { buildStandings, focusStandings, ownResultHeadline, sharedFirstLine, tiedHeadline, type TimedBrawlScore } from '../timed-brawl.ts';
+import { recordKos, nextGoalLine, safeLocalStorage, standingScoreLabel, ZERO_KO_TIP } from '../personal-best.ts';
 
 const PLAYER_HEX = PALETTE.playerColors.map((c) => `#${c.toString(16).padStart(6, '0')}`);
 
@@ -37,13 +37,12 @@ export class TimedBrawlEndScreen {
     this.root.id = 'timed-brawl-end-screen';
     this.root.innerHTML = `
       <div class="win-headline"><span class="tb-winner-swatch" id="tb-winner-swatch"></span><span id="tb-headline">&mdash;</span></div>
-      <div class="subtitle tb-rank-line" id="tb-rank"></div>
       <div class="subtitle" id="tb-subtitle">Time's up.</div>
-      <div class="subtitle tb-rule-line" id="tb-rule">${RANKING_RULE_LINE}</div>
       <div class="subtitle" id="tb-best"></div>
       <div class="tb-new-best hidden" id="tb-new-best">New best</div>
       <div class="subtitle" id="tb-next"></div>
       <div class="tb-standings" id="tb-standings"></div>
+      <div class="trail-line" role="status"></div>
       <button class="btn btn-primary" id="tb-rematch-btn">Play again</button>
       <div class="match-rating-slot"></div>
       <div class="feedback-end-screen-block">
@@ -76,6 +75,7 @@ export class TimedBrawlEndScreen {
    *   single source of truth for placement (see buildStandings).
    * @param scores every fighter's final koCount/deathCount.
    * @param localSlot the slot this client played, when known.
+   * @param trailLine cosmetic trail progress (trail-unlocks.ts), '' for none.
    */
   show(
     winnerSlot: number | null,
@@ -83,7 +83,9 @@ export class TimedBrawlEndScreen {
     scores: readonly TimedBrawlScore[],
     localSlot?: number,
     nameFor?: (slot: number) => string,
+    trailLine = '',
   ): void {
+    (this.root.querySelector('.trail-line') as HTMLDivElement).textContent = trailLine;
     const standings = buildStandings(leaderboard, scores);
     const won = localSlot !== undefined && localSlot !== null && localSlot >= 0 && localSlot === winnerSlot;
     // Deliberately no per-fighter colour on the headline itself -- keep
@@ -105,11 +107,7 @@ export class TimedBrawlEndScreen {
       this.winnerSwatch.style.display = won || ownHeadline === null ? 'inline-block' : 'none';
     }
     // The biggest text answers "how did I do?"; who won goes underneath.
-    const noKos = finishedWithoutKos(standings, localSlot);
-    const rankEl = this.root.querySelector('#tb-rank') as HTMLDivElement;
-    this.headline.textContent = noKos ? NO_KO_HEADLINE : ownHeadline ?? winnerLine;
-    rankEl.textContent = noKos ? (ownHeadline ?? '') : '';
-    rankEl.hidden = !noKos;
+    this.headline.textContent = ownHeadline ?? winnerLine;
     this.subtitle.textContent = ownHeadline === null
       ? 'Highest knockout count wins.'
       : won
@@ -123,9 +121,9 @@ export class TimedBrawlEndScreen {
     const nextEl = this.root.querySelector('#tb-next') as HTMLDivElement;
     const storage = safeLocalStorage();
     const result = me ? recordKos(storage, me.koCount) : null;
-    bestEl.textContent = result ? `Your KOs: ${result.kos}${result.best > 0 ? ` · Your best: ${result.best}` : ''}` : '';
+    bestEl.textContent = result ? `Your KOs: ${result.kos} · Best: ${result.best}` : '';
     newBestEl.classList.toggle('hidden', !result?.isNew);
-    nextEl.textContent = noKos ? zeroKoNextLine(result?.best ?? 0) : nextGoalLine(storage);
+    nextEl.textContent = result && result.kos === 0 && result.best === 0 ? ZERO_KO_TIP : nextGoalLine(storage);
     this.lastResult = winnerSlot === null ? 'tied' : won ? 'won' : 'lost';
 
     this.list.innerHTML = '';

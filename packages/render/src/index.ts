@@ -23,12 +23,15 @@ import { BODY_WIDTH, BODY_HEIGHT, HEAD_RADIUS } from './fighter-shape-placeholde
 import { ItemSprite } from './item-sprite.ts';
 import { HazardSprite } from './hazard-sprite.ts';
 import { drawDebugBoxes, makeDebugText, formatDebugText, type DebugFighterInput } from './debug-overlay.ts';
-import { EffectsLayer } from './effects.ts';
+import { EffectsLayer, EXPLOSION_HALF_WORLD } from './effects.ts';
+import { PlayerTrail } from './player-trail.ts';
 import { resolveAnimation } from '@bash-fighter/content';
 import {
   computeBadgePlacements,
   computeLocalPointer,
   computeLocalDamageReadout,
+  LOCAL_DAMAGE_CAPTION_TEXT,
+  LOCAL_DAMAGE_CAPTION_FONT_SIZE,
   type LocalPointerInput,
   LOCAL_DAMAGE_READOUT_FONT_SIZE,
   BADGE_STROKE_WIDTH_PX,
@@ -63,12 +66,12 @@ export { type BackdropId } from './backdrop.ts';
 export type { ArenaBounds, CameraView, CameraConfig } from './camera.ts';
 export { computeCamera, resetCameraSmoothing, worldToScreen } from './camera.ts';
 export { computeFollowCamera, computeOverviewCamera, SmoothedCamera, type FollowConfig } from './spectator-camera.ts';
-export { setLocalReadoutBottomInset } from './badge-layout.ts';
+export { setLocalReadoutBottomInset, showLocalDamageCaption } from './badge-layout.ts';
 export { PALETTE, FONT_FAMILY, UI_FONT_FAMILY } from './palette.ts';
 export { clampRenderResolution } from './resolution.ts';
 export { AdaptiveResolutionGovernor } from './adaptive-resolution.ts';
 export { renderCharacterIcon } from './character-icon.ts';
-export type { RenderFighterState, RenderItemState, RenderHazardState, PendingHitEffect, PendingEliminationEffect, RenderFrame } from './types.ts';
+export type { RenderFighterState, RenderItemState, RenderHazardState, PendingHitEffect, PendingEliminationEffect, PendingExplosionEffect, RenderFrame } from './types.ts';
 
 // Camera framing-floor geometry lives in framing.ts (extracted so it can be
 // unit-tested without pulling in Pixi/DOM -- see test/framing.test.ts). The
@@ -303,13 +306,19 @@ export class Renderer {
     text: '',
     style: { fontFamily: 'monospace', fontSize: LOCAL_DAMAGE_READOUT_FONT_SIZE, fill: PALETTE.hud, fontWeight: 'bold' },
   });
+  private readonly localDamageCaption = new Text({
+    text: LOCAL_DAMAGE_CAPTION_TEXT,
+    style: { fontFamily: 'monospace', fontSize: LOCAL_DAMAGE_CAPTION_FONT_SIZE, fill: PALETTE.hud },
+  });
+  private damageCaptionEnabled = false;
   private readonly debugText = makeDebugText();
   private stageBounds: StageBounds;
   private readonly effects = new EffectsLayer();
+  private readonly playerTrail = new PlayerTrail();
   private lastFrameTimeMs: number | null = null;
   // Frame-time-driven adaptive resolution governor (2026-09-21, see
-  // wiki: Real Player Measurements 2026-09-14 -- 82% of real sessions
-  // are touch, p95 client frame time 71ms, and MAX_RESOLUTION's static
+  // wiki: Real Player Measurements 2026-09-14 -- real phones
+  // run well over the frame budget, and MAX_RESOLUTION's static
   // clamp to 2 cannot help a phone still too slow at resolution 2).
   // Constructed once `init()` knows this device's initial (already
   // clamped) resolution; null until then, and left null entirely if a
@@ -391,6 +400,11 @@ export class Renderer {
 
   constructor(stageBounds: StageBounds) {
     this.stageBounds = stageBounds;
+  }
+
+  /** Colour of the local player's cosmetic trail, or null for none. */
+  setLocalTrail(colour: number | null): void {
+    this.playerTrail.setColour(colour);
   }
 
   /** Swap the static arena the renderer draws, e.g. once an online match's
@@ -503,6 +517,7 @@ export class Renderer {
     this.world.addChild(this.stageLayer);
     this.world.addChild(this.hazardContainer);
     this.world.addChild(this.spotlight);
+    this.world.addChild(this.playerTrail.root);
     this.world.addChild(this.spriteContainer);
     this.world.addChild(this.itemContainer);
     this.world.addChild(this.effects.root);
@@ -519,6 +534,10 @@ export class Renderer {
     this.badgeContainer.addChild(this.crownMarker);
     this.localDamageText.anchor.set(0, 1);
     this.badgeContainer.addChild(this.localDamageText);
+    this.localDamageCaption.anchor.set(0, 1);
+    this.localDamageCaption.alpha = 0.75;
+    this.localDamageCaption.visible = false;
+    this.badgeContainer.addChild(this.localDamageCaption);
 
     this.ready = true;
   }
@@ -888,12 +907,23 @@ export class Renderer {
     const readout = computeLocalDamageReadout(percent, this.viewSize);
     if (!readout) {
       this.localDamageText.visible = false;
+      this.localDamageCaption.visible = false;
       return;
     }
     this.localDamageText.visible = true;
     this.localDamageText.text = readout.text;
     this.localDamageText.position.set(readout.x, readout.y);
     this.localDamageText.style.fill = readout.danger ? PALETTE.danger : PALETTE.hud;
+    this.localDamageCaption.visible = this.damageCaptionEnabled;
+    if (this.damageCaptionEnabled) {
+      this.localDamageCaption.position.set(readout.x + this.localDamageText.width + 8, readout.y - 6);
+    }
+  }
+
+  /** Shows the "higher % = you fly farther" caption beside the local
+   * damage readout (see showLocalDamageCaption in badge-layout.ts). */
+  setDamageCaptionEnabled(enabled: boolean): void {
+    this.damageCaptionEnabled = enabled;
   }
 
   /** Ground-truth check of the browser's own WebGL context, independent
@@ -1100,6 +1130,17 @@ export class Renderer {
       const screen = worldToScreen(elim.worldX, elim.worldY, cam, vw, vh);
       this.effects.spawnElimination(screen.x, screen.y, shakeAttenuationFor(elim.worldX, elim.worldY));
     }
+    for (const boom of frame.explosionEffects ?? []) {
+      const screen = worldToScreen(boom.worldX, boom.worldY, cam, vw, vh);
+      // Half-extent in screen px from this frame's camera scale, so the
+      // burst covers the blast's real 40x40 world units at any zoom.
+      this.effects.spawnExplosion(
+        screen.x,
+        screen.y,
+        EXPLOSION_HALF_WORLD * cam.scale,
+        shakeAttenuationFor(boom.worldX, boom.worldY),
+      );
+    }
 
     // Freeze-frame: hold the last drawn picture for a few milliseconds on
     // a strong hit. This never touches the sim -- it just skips this
@@ -1109,6 +1150,11 @@ export class Renderer {
     if (this.freezeRemainingMs > 0) {
       this.freezeRemainingMs -= dtMs;
       this.effects.update(dtMs);
+      for (let i = 0; i < frame.fighters.length; i++) {
+        const f = frame.fighters[i] as RenderFighterState;
+        if (f.eliminated) this.effects.resetTrail(i);
+        else this.effects.syncTrailPos(i, f.x, f.y);
+      }
       return;
     }
 
@@ -1132,6 +1178,7 @@ export class Renderer {
     let fightersAlive = 0;
     let fightersOnScreen = 0;
     this.spotlight.clear();
+    const trailView = { cam, viewWidth: vw, viewHeight: vh };
     for (let i = 0; i < frame.fighters.length; i++) {
       const f = frame.fighters[i] as RenderFighterState;
       const sprite = this.sprites[i] as FighterSprite;
@@ -1146,7 +1193,7 @@ export class Renderer {
       if (screen.x >= 0 && screen.x <= vw && screen.y >= 0 && screen.y <= vh) fightersOnScreen += 1;
       sprite.root.position.set(screen.x, screen.y);
       sprite.root.scale.set(cam.scale); // silhouette is drawn in world units
-      this.effects.trailFighter(i, screen.x, screen.y, f.hitstun > 0);
+      this.effects.trailFighter(i, f.x, f.y, f.hitstun > 0, dtMs, trailView);
       const char = frame.characters[i] as CharacterData | undefined;
       const isLocalPlayer = frame.localPlayerIndex === i;
       if (isLocalPlayer) this.drawSpotlight(now, screen.x, screen.y, cam.scale);
@@ -1200,6 +1247,11 @@ export class Renderer {
         top: screen.y - bodyTopWorld * cam.scale,
         bottom: screen.y,
       });
+    }
+    if (localLivingFighter && localLivingFighter.state !== FighterStateId.DEAD) {
+      this.playerTrail.update(localLivingFighter.x, localLivingFighter.y + BODY_HEIGHT / 2, dtMs, cam, vw, vh);
+    } else {
+      this.playerTrail.clear();
     }
     this.lastFrameFightersAlive = fightersAlive;
     this.lastFrameFightersOnScreen = fightersOnScreen;
